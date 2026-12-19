@@ -1,0 +1,88 @@
+name: build-windows-fixed
+
+# 在 GitHub 云端 Windows runner 上构建，无需本机安装 Flutter / Visual Studio。
+# 用法：在 GitHub Actions 页面选择本 workflow -> Run workflow，构建完成后下载 Artifact。
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout upstream dev branch (1.11.7+11107)
+        uses: actions/checkout@v4
+        with:
+          repository: xiaoyaocz/dart_simple_live
+          ref: dev
+
+      - name: Setup Flutter 3.38.x
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.38.x"
+          channel: stable
+          cache: true
+
+      - name: Enable Windows desktop
+        run: flutter config --enable-windows-desktop
+
+      - name: Download flutter_inappwebview_windows 0.6.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest -Uri "https://pub.dev/api/archives/flutter_inappwebview_windows-0.6.0.tar.gz" -OutFile "$env:RUNNER_TEMP\inappwin.tar.gz"
+          New-Item -ItemType Directory -Force -Path "third_party\flutter_inappwebview_windows" | Out-Null
+          tar -xzf "$env:RUNNER_TEMP\inappwin.tar.gz" -C "third_party\flutter_inappwebview_windows"
+
+      - name: Patch exit crash (AddRef compositor & dispatcher queue)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $f = "third_party\flutter_inappwebview_windows\windows\in_app_webview\in_app_webview_manager.cpp"
+          $s = Get-Content -Raw -LiteralPath $f
+          if ($s -notmatch "compositor_ = graphics_context_->CreateCompositor\(\);") {
+            throw "patch anchor not found"
+          }
+          $inject = @"
+          compositor_ = graphics_context_->CreateCompositor();
+                  // FIX(exit-crash): keep extra refs so static com_ptr destructors at process exit
+                  // do not Release Compositor / DispatcherQueueController after CoreMessaging teardown.
+                  if (compositor_) {
+                    compositor_->AddRef();
+                  }
+                  if (dispatcher_queue_controller_) {
+                    dispatcher_queue_controller_.get()->AddRef();
+                  }
+          "@
+          $s = [regex]::Replace($s, "compositor_ = graphics_context_->CreateCompositor\(\);", $inject.Trim(), 1)
+          Set-Content -LiteralPath $f -Value $s -Encoding UTF8 -NoNewline
+          if (-not (Select-String -LiteralPath $f -Pattern "dispatcher_queue_controller_.get\(\)->AddRef" -Quiet)) {
+            throw "patch failed"
+          }
+
+      - name: Add dependency_overrides
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $p = "simple_live_app\pubspec.yaml"
+          $override = "`ndependency_overrides:`n  flutter_inappwebview_windows:`n    path: ../third_party/flutter_inappwebview_windows`n"
+          Add-Content -LiteralPath $p -Value $override -Encoding UTF8
+
+      - name: Restore packages
+        working-directory: simple_live_app
+        run: flutter pub get
+
+      - name: Build Windows release
+        working-directory: simple_live_app
+        run: flutter build windows --release
+
+      - name: Zip release folder
+        shell: pwsh
+        run: Compress-Archive -Path "simple_live_app\build\windows\x64\runner\Release\*" -DestinationPath "simple_live_windows_fixed.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: simple_live_windows_fixed
+          path: simple_live_windows_fixed.zip
+          if-no-files-found: error
